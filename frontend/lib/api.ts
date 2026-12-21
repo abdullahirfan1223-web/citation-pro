@@ -1,6 +1,5 @@
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
 export interface NapData {
   business_id?: number;
   url: string;
@@ -40,11 +39,15 @@ export interface AgentStatus {
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
+  const text = await res.text();
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || `Request failed with status ${res.status}`);
+    throw new Error(`API error (${res.status})`);
   }
-  return res.json();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("Server returned invalid response");
+  }
 }
 
 export async function extractNap(url: string, country: string): Promise<NapData> {
