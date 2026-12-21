@@ -1,0 +1,12 @@
+node_modules/
+frontend/node_modules/
+frontend/.next/
+.next/
+backend/.venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+backend/.env
+frontend/.env.local
+*.db

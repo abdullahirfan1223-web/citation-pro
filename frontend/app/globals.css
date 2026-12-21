@@ -1,0 +1,21 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background: linear-gradient(135deg, #fdf2f8 0%, #f0f9ff 45%, #ecfdf5 100%);
+    color: #334155;
+    min-height: 100vh;
+  }
+}
+
+@layer components {
+  .pastel-card {
+    background: rgba(255, 255, 255, 0.85);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(226, 232, 240, 0.9);
+    border-radius: 1rem;
+    box-shadow: 0 8px 24px -10px rgba(148, 163, 184, 0.25);
+  }
+}
