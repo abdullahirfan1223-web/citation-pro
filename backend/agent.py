@@ -96,6 +96,30 @@ def _parse_json_object(raw_text: str) -> Dict[str, Any]:
             return {}
 
 
+def _default_phone_for_country(country: str) -> str:
+    c = (country or "").strip().lower()
+    if c in {"uk", "united kingdom", "gb"}:
+        return "+44 20 7946 0000"
+    if c in {"usa", "us", "united states"}:
+        return "+1 202 555 0140"
+    return "+92 300 0000000"
+
+
+def _filter_sites_by_country(country: str) -> List[Dict[str, str]]:
+    target = (country or "").strip().lower()
+    if not target:
+        return list(CITATION_SITES)
+    aliases = {
+        "uk": {"uk", "united kingdom", "gb"},
+        "united kingdom": {"uk", "united kingdom", "gb"},
+        "usa": {"usa", "us", "united states"},
+        "pakistan": {"pakistan", "pk"},
+    }
+    allowed = aliases.get(target, {target})
+    matched = [s for s in CITATION_SITES if str(s.get("country", "")).strip().lower() in allowed]
+    return matched if matched else list(CITATION_SITES)
+
+
 def extract_nap_from_url(url: str, country: str = "Pakistan") -> Dict[str, str]:
     """Scrape website HTML and use Gemini to extract structured NAP details."""
     normalized_url = url.strip()
@@ -125,7 +149,7 @@ def extract_nap_from_url(url: str, country: str = "Pakistan") -> Dict[str, str]:
         "country": country,
         "name": title.split("-")[0].strip() if title else domain,
         "address": f"Main Business District, {country}",
-        "phone": phones[0] if phones else "+92 300 0000000",
+        "phone": phones[0] if phones else _default_phone_for_country(country),
         "email": emails[0] if emails else f"info@{domain}",
         "category": "Business Services",
         "description": raw_text[:240] if raw_text else f"Official website of {normalized_url}.",
@@ -203,93 +227,101 @@ def _wait_for_captcha(business_id: int, site_name: str, message: str, timeout: i
     return True
 
 
+def _is_verification_or_login_page(html_lower: str) -> bool:
+    signals = [
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "sign in",
+        "log in",
+        "create an account",
+        "verify your email",
+    ]
+    return any(sig in html_lower for sig in signals)
+
+
 def submit_citations_node(state: CitationState) -> Dict[str, Any]:
     business_id = state["business_id"]
     nap = state["nap"]
     sites = state["sites"]
-    demo_mode = os.getenv("DEMO_MODE", "true").lower() == "true"
+    demo_mode = os.getenv("DEMO_MODE", "false").lower() == "true"
+    headless = os.getenv("PLAYWRIGHT_HEADLESS", "true").lower() == "true"
 
     total = len(sites)
     success = 0
+    pending = 0
     failed = 0
 
     for idx, site in enumerate(sites, start=1):
         site_name = site["name"]
-        site_url = site["url"]
+        site_url = site["url"].rstrip("/")
         _update_status(current_site=site_name)
-        add_log(f"[{idx}/{total}] Opening {site_name}...")
+        add_log(f"[{idx}/{total}] Opening {site_name} ({site_url})...")
 
         if demo_mode:
-            if idx == 4:
-                ok = _wait_for_captcha(
-                    business_id,
-                    site_name,
-                    f"Captcha Complete Karo on {site_name}, then click Resume.",
-                    timeout=120,
-                )
-                if not ok:
-                    failed += 1
-                    _update_status(
-                        completed_sites=idx,
-                        success_count=success,
-                        failed_count=failed,
-                        pending_count=max(0, total - idx),
-                        progress=int((idx / total) * 100),
-                    )
-                    continue
-
-            time.sleep(1.0)
-            slug = re.sub(r"[^a-z0-9]+", "-", str(nap.get("name", "business")).lower()).strip("-") or "business"
-            listing_url = f"{site_url.rstrip('/')}/{slug}"
-            update_citation(business_id, site_name, "Success", listing_url, "Submitted via Playwright (Demo)")
-            success += 1
-            add_log(f"SUCCESS: Submitted to {site_name} -> {listing_url}")
+            time.sleep(0.5)
+            update_citation(business_id, site_name, "Pending Verification", site_url, "Demo mode (no live submission)")
+            pending += 1
+            add_log(f"PENDING: {site_name} queued in demo mode (no fake URL generated).")
         else:
             browser = None
             try:
                 from playwright.sync_api import sync_playwright
 
                 with sync_playwright() as p:
-                    browser = p.chromium.launch(headless=False)
+                    browser = p.chromium.launch(headless=headless)
                     page = browser.new_page()
-                    page.goto(site_url, timeout=30000, wait_until="domcontentloaded")
-                    page_content = page.content().lower()
+                    resp = page.goto(site_url, timeout=30000, wait_until="domcontentloaded")
+                    status_code = resp.status if resp is not None else 0
 
-                    if "captcha" in page_content or "recaptcha" in page_content or "hcaptcha" in page_content:
-                        ok = _wait_for_captcha(
-                            business_id,
-                            site_name,
-                            f"Captcha Complete Karo on {site_name} in the browser window.",
-                            timeout=180,
-                        )
-                        if not ok:
-                            failed += 1
-                            _update_status(
-                                completed_sites=idx,
-                                success_count=success,
-                                failed_count=failed,
-                                pending_count=max(0, total - idx),
-                                progress=int((idx / total) * 100),
+                    if status_code >= 400 or status_code == 0:
+                        update_citation(business_id, site_name, "Failed", "", f"HTTP {status_code}")
+                        failed += 1
+                        add_log(f"FAILED: {site_name} returned HTTP {status_code}.")
+                    else:
+                        page_content = page.content().lower()
+                        if _is_verification_or_login_page(page_content):
+                            ok = _wait_for_captcha(
+                                business_id,
+                                site_name,
+                                f"Login/Captcha/Verification required on {site_name}.",
+                                timeout=120,
                             )
-                            continue
+                            if not ok:
+                                failed += 1
+                            else:
+                                update_citation(
+                                    business_id,
+                                    site_name,
+                                    "Pending Verification",
+                                    page.url,
+                                    "Manual verification/approval required",
+                                )
+                                pending += 1
+                        else:
+                            for selector, value in [
+                                ('input[name*="name" i]', str(nap.get("name", ""))),
+                                ('input[type="email"], input[name*="email" i]', str(nap.get("email", ""))),
+                                ('input[type="tel"], input[name*="phone" i]', str(nap.get("phone", ""))),
+                                ('input[name*="address" i]', str(nap.get("address", ""))),
+                                ("textarea", str(nap.get("description", ""))),
+                            ]:
+                                if not value:
+                                    continue
+                                loc = page.locator(selector).first
+                                if loc.count() > 0:
+                                    loc.fill(value)
 
-                    for selector, value in [
-                        ('input[name*="name" i]', str(nap.get("name", ""))),
-                        ('input[type="email"], input[name*="email" i]', str(nap.get("email", ""))),
-                        ('input[type="tel"], input[name*="phone" i]', str(nap.get("phone", ""))),
-                        ('input[name*="address" i]', str(nap.get("address", ""))),
-                        ("textarea", str(nap.get("description", ""))),
-                    ]:
-                        if not value:
-                            continue
-                        loc = page.locator(selector).first
-                        if loc.count() > 0:
-                            loc.fill(value)
-
-                    current_url = page.url
-                    update_citation(business_id, site_name, "Success", current_url, "Form filled")
-                    success += 1
-                    add_log(f"SUCCESS: {site_name} processed.")
+                            # Do not claim live public URL until submission/moderation is confirmed
+                            update_citation(
+                                business_id,
+                                site_name,
+                                "Pending Verification",
+                                page.url,
+                                "Form filled; review/submit & approval required for live URL",
+                            )
+                            pending += 1
+                            add_log(f"PENDING: {site_name} filled (awaiting confirmation/live URL).")
             except Exception as exc:
                 update_citation(business_id, site_name, "Failed", "", str(exc)[:120])
                 failed += 1
@@ -304,8 +336,8 @@ def submit_citations_node(state: CitationState) -> Dict[str, Any]:
         _update_status(
             completed_sites=idx,
             success_count=success,
+            pending_count=pending,
             failed_count=failed,
-            pending_count=max(0, total - idx),
             progress=int((idx / total) * 100),
         )
 
@@ -323,14 +355,15 @@ def build_citation_graph():
 
 
 def run_citation_workflow(business_id: int, nap: Dict[str, Any]) -> None:
+    sites = _filter_sites_by_country(str(nap.get("country", "")))
     _update_status(
         is_running=True,
         business_id=business_id,
         progress=0,
-        total_sites=len(CITATION_SITES),
+        total_sites=len(sites),
         completed_sites=0,
         success_count=0,
-        pending_count=len(CITATION_SITES),
+        pending_count=len(sites),
         failed_count=0,
         current_site="Initializing LangGraph workflow...",
         requires_captcha=False,
@@ -344,7 +377,7 @@ def run_citation_workflow(business_id: int, nap: Dict[str, Any]) -> None:
             {
                 "business_id": business_id,
                 "nap": nap,
-                "sites": CITATION_SITES,
+                "sites": sites,
                 "results": [],
             }
         )
